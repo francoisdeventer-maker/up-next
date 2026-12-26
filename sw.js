@@ -1,5 +1,5 @@
 // Keeps Up Next working offline. Change VERSION whenever any app file changes.
-const VERSION = 'v2';
+const VERSION = 'v3';
 const SHELL = 'upnext-shell-' + VERSION;
 const POSTERS = 'upnext-posters';
 const MAX_POSTERS = 400;

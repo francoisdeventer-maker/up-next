@@ -23,62 +23,31 @@ const ICONS = {
 };
 const icon = (n) => `<svg viewBox="0 0 24 24" aria-hidden="true">${ICONS[n]}</svg>`;
 
-/* ================= Saving on the phone ================= */
-const DB = {
-  db: null,
-  // Android sometimes leaves storage requests unanswered, so nothing here may wait forever.
-  open() {
-    return new Promise((ok, no) => {
-      const r = indexedDB.open('up-next', 1);
-      let late = false;
-      const timer = setTimeout(() => { late = true; no(new Error('Storage did not open in time')); }, 4000);
-      r.onupgradeneeded = () => { r.result.createObjectStore('items', { keyPath: 'id' }); r.result.createObjectStore('kv'); };
-      r.onsuccess = () => {
-        clearTimeout(timer);
-        const db = r.result;
-        if (late) { db.close(); return; }
-        db.onclose = () => { if (this.db === db) this.db = null; }; // Android can cut the connection.
-        db.onversionchange = () => { db.close(); if (this.db === db) this.db = null; };
-        this.db = db;
-        ok();
-      };
-      r.onerror = () => { clearTimeout(timer); no(r.error); };
-    });
-  },
-  // "strict" makes sure a tick is on disk before the app can be swiped away.
-  async run(mode, fn) {
-    if (!this.db) await this.open();
-    try { return await this.once(mode, fn); } catch (e) {
-      if (e.name !== 'InvalidStateError') throw e;
-      this.db = null; // The connection went stale while the app was in the background.
-      await this.open();
-      return this.once(mode, fn);
-    }
-  },
-  once(mode, fn) {
-    return new Promise((ok, no) => {
-      const t = this.db.transaction(['items', 'kv'], mode, { durability: 'strict' });
-      const out = fn(t.objectStore('items'), t.objectStore('kv'));
-      if (mode === 'readwrite' && t.commit) t.commit(); // Don't wait around: finish even if the app closes now.
-      const timer = mode === 'readonly' ? setTimeout(() => { no(new Error('Storage did not answer in time')); try { t.abort(); } catch { /* already over */ } }, 4000) : 0;
-      t.oncomplete = () => { clearTimeout(timer); ok(out && out.result); };
-      t.onerror = t.onabort = () => { clearTimeout(timer); no(t.error || new Error('Storage stopped')); };
-    });
-  },
-};
+/* ================= Saving on the phone =================
+   The list is one entry in localStorage. It is read and written on the spot, so
+   unlike the phone's database (IndexedDB, used at first) it can never leave the
+   app waiting for an answer. */
+const KEY = 'up-next';
 let items = [];
-let settings = { seeded: false, tmdbKey: '', lastBackup: null, lastType: 'movie' };
-const channel = 'BroadcastChannel' in window ? new BroadcastChannel('up-next') : null;
+let settings = { tmdbKey: '', lastBackup: null, lastType: 'movie', rescue: 'done' };
 
-async function load() {
-  const [list, saved] = await Promise.all([DB.run('readonly', (i) => i.getAll()), DB.run('readonly', (_, kv) => kv.get('settings'))]);
-  items = list || [];
-  settings = { ...settings, ...(saved || {}) };
-}
-async function write(fn) {
+function readSaved() {
+  const raw = localStorage.getItem(KEY);
+  if (!raw) return false;
   try {
-    await DB.run('readwrite', fn);
-    if (channel) channel.postMessage('changed');
+    const d = JSON.parse(raw);
+    items = d.items.map((i) => L.clean(i, Date.now())).filter(Boolean);
+    settings = { ...settings, ...d.settings };
+    return true;
+  } catch (e) {
+    console.error(e);
+    localStorage.setItem(KEY + '-damaged', raw); // Never throw a list away.
+    return false;
+  }
+}
+function save() {
+  try {
+    localStorage.setItem(KEY, JSON.stringify({ version: 2, items, settings }));
     return true;
   } catch (e) {
     console.error(e);
@@ -90,23 +59,55 @@ const find = (id) => items.find((i) => i.id === id);
 function saveItem(item, quiet) {
   const n = { ...item, updated: Date.now() };
   items = find(n.id) ? items.map((i) => (i.id === n.id ? n : i)) : [...items, n];
-  write((s) => s.put(n));
+  save();
   if (!quiet) render();
   return n;
 }
 function removeItems(ids) {
   items = items.filter((i) => !ids.includes(i.id));
-  write((s) => { ids.forEach((id) => s.delete(id)); });
+  save();
   render();
 }
 function replaceAll(list) {
   items = list;
   render();
-  return write((s) => { s.clear(); list.forEach((i) => s.put(i)); });
+  return save();
 }
 function saveSettings(patch) {
   settings = { ...settings, ...patch };
-  return write((_, kv) => { kv.put(settings, 'settings'); });
+  return save();
+}
+
+// Reads the list saved by the first version of the app. Answers with
+// { items, settings }, null if there never was one, or an error if it is stuck.
+function readOldDatabase(wait) {
+  return new Promise((ok, no) => {
+    setTimeout(() => no(new Error('The old list is not answering')), wait);
+    const r = indexedDB.open('up-next', 1);
+    let fresh = false;
+    r.onupgradeneeded = () => { fresh = true; r.transaction.abort(); };
+    r.onerror = () => (fresh ? ok(null) : no(r.error));
+    r.onsuccess = () => {
+      const db = r.result;
+      try {
+        const t = db.transaction(['items', 'kv'], 'readonly');
+        const list = t.objectStore('items').getAll(), kv = t.objectStore('kv').get('settings');
+        t.oncomplete = () => { db.close(); ok({ items: list.result.map((i) => L.clean(i, Date.now())).filter(Boolean), settings: kv.result || {} }); };
+        t.onabort = () => { db.close(); no(t.error); };
+      } catch (e) { db.close(); no(e); }
+    };
+  });
+}
+async function rescueOldList() {
+  let old;
+  try { old = await readOldDatabase(60000); } catch (e) { console.warn(e); return; }
+  if (settings.rescue !== 'pending') return;
+  const m = L.mergeBackup(items, old ? old.items : []);
+  items = m.items;
+  settings = { ...settings, tmdbKey: settings.tmdbKey || (old && old.settings.tmdbKey) || '', rescue: 'done' };
+  save();
+  render();
+  if (m.added) toast(`${plural(m.added, 'earlier title')} brought back.`);
 }
 
 /* ================= Toast ================= */
@@ -275,7 +276,8 @@ function renderHome() {
   const on = activeFilters();
   const browsing = !filters.q.trim() && !on.length;
   const samples = items.filter((i) => i.sample);
-  $('#notices').innerHTML = (samples.length ? `<div class="notice"><p>${plural(samples.length, 'sample title')} to show you around.</p><button type="button" data-act="clear-samples">Clear samples</button></div>` : '')
+  $('#notices').innerHTML = (settings.rescue === 'pending' ? '<div class="notice"><p>Your phone is still holding on to your earlier titles. Restart the phone, then open Up Next, and they’ll come back.</p><button type="button" data-act="forget-old">Skip</button></div>' : '')
+    + (samples.length ? `<div class="notice"><p>${plural(samples.length, 'sample title')} to show you around.</p><button type="button" data-act="clear-samples">Clear samples</button></div>` : '')
     + (installEvent ? '<div class="notice"><p>Put Up Next on your home screen.</p><button type="button" data-act="install">Install</button></div>' : '');
   const wants = items.filter((i) => i.status === 'want');
   const dust = L.dusty(items, now)[0];
@@ -662,7 +664,7 @@ async function saveKey() {
   state.textContent = 'Checking…';
   try {
     await tmdb('/configuration', {}, key);
-    await saveSettings({ tmdbKey: key });
+    saveSettings({ tmdbKey: key });
     if (tab === 'stats') { $('#tmdb').value = key; render(); }
     toast('Key works. Details will fill in as you add titles.');
   } catch (e) { state.textContent = e.message + ' The key was not saved.'; }
@@ -762,7 +764,7 @@ async function exportBackup() {
   a.click();
   a.remove();
   setTimeout(() => URL.revokeObjectURL(a.href), 60000);
-  await saveSettings({ lastBackup: now });
+  saveSettings({ lastBackup: now });
   render();
   toast(`Backup of ${plural(items.length, 'title')} saved to Downloads.`);
 }
@@ -773,12 +775,12 @@ async function importBackup(file) {
   const before = items;
   const undo = () => { replaceAll(before); toast('Back to how it was.'); };
   const lost = b.skipped ? ` ${plural(b.skipped, 'entry', 'entries')} couldn’t be read.` : '';
-  const replace = async () => { if (await replaceAll(b.items)) toast(`Restored ${plural(b.items.length, 'title')}.${lost}`, undo); };
+  const replace = () => { if (replaceAll(b.items)) toast(`Restored ${plural(b.items.length, 'title')}.${lost}`, undo); };
   if (!items.some((i) => !i.sample)) { replace(); return; }
   confirmBox({
     title: 'Restore this backup?', text: `It has ${plural(b.items.length, 'title')}${b.exportedAt ? `, saved on ${fmtDate(b.exportedAt)}` : ''}. Your list has ${items.length} now.${lost}`,
     buttons: [
-      { label: 'Add to my list', cls: '', async run() { const m = L.mergeBackup(items, b.items); if (await replaceAll(m.items)) toast(`${m.added} added, ${m.updated} updated, ${m.same} already here.`, undo); } },
+      { label: 'Add to my list', cls: '', run() { const m = L.mergeBackup(items, b.items); if (replaceAll(m.items)) toast(`${m.added} added, ${m.updated} updated, ${m.same} already here.`, undo); } },
       { label: 'Replace my whole list', cls: 'ghost danger', run: replace },
       { label: 'Cancel' },
     ],
@@ -802,8 +804,9 @@ const actions = {
   wview: (v) => { watchedView = v; render(); },
   'dust-keep': (id) => { const p = find(id); saveItem({ ...p, dustSnooze: Date.now() + 60 * L.DAY }); toast('Dusted off. I’ll ask again in two months.', () => restore(p)); },
   'dust-go': (id) => { const p = find(id); saveItem(L.withStatus(p, 'gaveup', Date.now())); toast(`Let go of “${p.title}”. It’s under Gave up.`, () => restore(p)); },
+  'forget-old': () => { saveSettings({ rescue: 'done' }); render(); toast('Starting fresh', () => { saveSettings({ rescue: 'pending' }); render(); rescueOldList(); }); },
   'clear-samples': clearSamples, export: exportBackup, import: () => $('#file').click(),
-  'tmdb-save': saveKey, 'tmdb-clear': async () => { $('#tmdb').value = ''; await saveSettings({ tmdbKey: '' }); render(); toast('Key removed.'); },
+  'tmdb-save': saveKey, 'tmdb-clear': () => { $('#tmdb').value = ''; saveSettings({ tmdbKey: '' }); render(); toast('Key removed.'); },
   install: async () => { const e = installEvent; installEvent = null; if (e) { e.prompt(); await e.userChoice; } render(); },
 };
 document.addEventListener('click', (e) => {
@@ -822,38 +825,37 @@ addEventListener('appinstalled', () => { installEvent = null; if (started) rende
 
 /* ================= Start ================= */
 let started = false;
-let stale = false;
-async function catchUp() {
-  // A copy in the background must not touch storage: if Android puts it to sleep
-  // halfway through, it locks the list and the next copy to open can't read it.
-  if (!started || !stale || document.hidden) return;
-  stale = false;
-  try { await load(); if (!overlays.length) render(); } catch (e) { stale = true; console.warn(e); }
-}
-document.addEventListener('visibilitychange', catchUp);
-if (channel) channel.onmessage = () => { stale = true; catchUp(); };
+// Another copy of the app changed the list: show the same thing here.
+function catchUp() { if (started && readSaved() && !overlays.length) render(); }
+addEventListener('storage', (e) => { if (e.key === KEY) catchUp(); });
+document.addEventListener('visibilitychange', () => { if (!document.hidden) catchUp(); });
 
 (async () => {
   // First, so that a fix can always reach the phone even if the rest goes wrong.
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch((e) => console.warn('Offline mode unavailable', e));
   const wanted = new URLSearchParams(location.search).get('do');
   history.replaceState({ d: 0 }, '', location.pathname);
-  try {
-    try { await load(); } catch (e) { console.warn('Trying storage again', e); DB.db = null; await load(); }
-  } catch (e) {
+  let saved;
+  try { saved = readSaved(); } catch (e) {
     console.error(e);
-    $('#view').innerHTML = empty('Your list is taking a break', 'Your phone isn’t letting Up Next read it right now. Nothing has been deleted. Close any Chrome tab that has Up Next open, then try again.', '<a class="btn" href="./">Try again</a>');
-    $('#fab').hidden = true;
+    $('#view').innerHTML = empty('Up Next can’t save here', 'Your browser is blocking storage. Close any private or incognito window and open the app in Chrome.', '<a class="btn" href="./">Try again</a>');
     return;
   }
-  if (!settings.seeded) {
-    items = L.samples(Date.now());
-    await write((s, kv) => { items.forEach((i) => s.put(i)); kv.put({ ...settings, seeded: true }, 'settings'); });
-    settings.seeded = true;
+  if (!saved) {
+    try {
+      const old = await readOldDatabase(2500);
+      if (old) { items = old.items; settings = { ...settings, tmdbKey: old.settings.tmdbKey || '', lastBackup: old.settings.lastBackup || null, lastType: old.settings.lastType || 'movie' }; }
+      else items = L.samples(Date.now());
+    } catch (e) {
+      console.warn(e);
+      settings.rescue = 'pending'; // Open anyway and keep trying.
+    }
+    save();
   }
   started = true;
   $('#fab').hidden = false;
   render();
+  if (settings.rescue === 'pending') rescueOldList();
   if (wanted === 'add') addNew();
   if (wanted === 'pick' && items.some((i) => i.status === 'want')) openPicker();
   if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
