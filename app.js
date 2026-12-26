@@ -26,22 +26,43 @@ const icon = (n) => `<svg viewBox="0 0 24 24" aria-hidden="true">${ICONS[n]}</sv
 /* ================= Saving on the phone ================= */
 const DB = {
   db: null,
+  // Android sometimes leaves storage requests unanswered, so nothing here may wait forever.
   open() {
     return new Promise((ok, no) => {
       const r = indexedDB.open('up-next', 1);
+      let late = false;
+      const timer = setTimeout(() => { late = true; no(new Error('Storage did not open in time')); }, 4000);
       r.onupgradeneeded = () => { r.result.createObjectStore('items', { keyPath: 'id' }); r.result.createObjectStore('kv'); };
-      r.onsuccess = () => { this.db = r.result; ok(); };
-      r.onerror = () => no(r.error);
+      r.onsuccess = () => {
+        clearTimeout(timer);
+        const db = r.result;
+        if (late) { db.close(); return; }
+        db.onclose = () => { if (this.db === db) this.db = null; }; // Android can cut the connection.
+        db.onversionchange = () => { db.close(); if (this.db === db) this.db = null; };
+        this.db = db;
+        ok();
+      };
+      r.onerror = () => { clearTimeout(timer); no(r.error); };
     });
   },
   // "strict" makes sure a tick is on disk before the app can be swiped away.
-  run(mode, fn) {
+  async run(mode, fn) {
+    if (!this.db) await this.open();
+    try { return await this.once(mode, fn); } catch (e) {
+      if (e.name !== 'InvalidStateError') throw e;
+      this.db = null; // The connection went stale while the app was in the background.
+      await this.open();
+      return this.once(mode, fn);
+    }
+  },
+  once(mode, fn) {
     return new Promise((ok, no) => {
       const t = this.db.transaction(['items', 'kv'], mode, { durability: 'strict' });
       const out = fn(t.objectStore('items'), t.objectStore('kv'));
       if (mode === 'readwrite' && t.commit) t.commit(); // Don't wait around: finish even if the app closes now.
-      t.oncomplete = () => ok(out && out.result);
-      t.onerror = t.onabort = () => no(t.error);
+      const timer = mode === 'readonly' ? setTimeout(() => { no(new Error('Storage did not answer in time')); try { t.abort(); } catch { /* already over */ } }, 4000) : 0;
+      t.oncomplete = () => { clearTimeout(timer); ok(out && out.result); };
+      t.onerror = t.onabort = () => { clearTimeout(timer); no(t.error || new Error('Storage stopped')); };
     });
   },
 };
@@ -50,8 +71,9 @@ let settings = { seeded: false, tmdbKey: '', lastBackup: null, lastType: 'movie'
 const channel = 'BroadcastChannel' in window ? new BroadcastChannel('up-next') : null;
 
 async function load() {
-  items = (await DB.run('readonly', (i) => i.getAll())) || [];
-  settings = { ...settings, ...((await DB.run('readonly', (_, kv) => kv.get('settings'))) || {}) };
+  const [list, saved] = await Promise.all([DB.run('readonly', (i) => i.getAll()), DB.run('readonly', (_, kv) => kv.get('settings'))]);
+  items = list || [];
+  settings = { ...settings, ...(saved || {}) };
 }
 async function write(fn) {
   try {
@@ -795,19 +817,32 @@ document.addEventListener('change', (e) => {
   if (e.target.id === 'sort') { sort = e.target.value; renderHome(); }
   if (e.target.id === 'file' && e.target.files[0]) { const f = e.target.files[0]; e.target.value = ''; importBackup(f); }
 });
-addEventListener('beforeinstallprompt', (e) => { e.preventDefault(); installEvent = e; if (DB.db) render(); });
-addEventListener('appinstalled', () => { installEvent = null; render(); });
+addEventListener('beforeinstallprompt', (e) => { e.preventDefault(); installEvent = e; if (started) render(); });
+addEventListener('appinstalled', () => { installEvent = null; if (started) render(); });
 
 /* ================= Start ================= */
+let started = false;
+let stale = false;
+async function catchUp() {
+  // A copy in the background must not touch storage: if Android puts it to sleep
+  // halfway through, it locks the list and the next copy to open can't read it.
+  if (!started || !stale || document.hidden) return;
+  stale = false;
+  try { await load(); if (!overlays.length) render(); } catch (e) { stale = true; console.warn(e); }
+}
+document.addEventListener('visibilitychange', catchUp);
+if (channel) channel.onmessage = () => { stale = true; catchUp(); };
+
 (async () => {
+  // First, so that a fix can always reach the phone even if the rest goes wrong.
+  if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch((e) => console.warn('Offline mode unavailable', e));
   const wanted = new URLSearchParams(location.search).get('do');
   history.replaceState({ d: 0 }, '', location.pathname);
   try {
-    await DB.open();
-    await load();
+    try { await load(); } catch (e) { console.warn('Trying storage again', e); DB.db = null; await load(); }
   } catch (e) {
     console.error(e);
-    $('#view').innerHTML = empty('Up Next can’t save here', 'Your browser is blocking storage. Close any private or incognito window and open the app in Chrome.');
+    $('#view').innerHTML = empty('Your list is taking a break', 'Your phone isn’t letting Up Next read it right now. Nothing has been deleted. Close any Chrome tab that has Up Next open, then try again.', '<a class="btn" href="./">Try again</a>');
     $('#fab').hidden = true;
     return;
   }
@@ -816,10 +851,10 @@ addEventListener('appinstalled', () => { installEvent = null; render(); });
     await write((s, kv) => { items.forEach((i) => s.put(i)); kv.put({ ...settings, seeded: true }, 'settings'); });
     settings.seeded = true;
   }
+  started = true;
+  $('#fab').hidden = false;
   render();
-  if (channel) channel.onmessage = async () => { await load(); if (!overlays.length) render(); };
   if (wanted === 'add') addNew();
   if (wanted === 'pick' && items.some((i) => i.status === 'want')) openPicker();
   if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
-  if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch((e) => console.warn('Offline mode unavailable', e));
 })();
